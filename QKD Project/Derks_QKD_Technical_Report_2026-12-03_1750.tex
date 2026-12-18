@@ -1,0 +1,406 @@
+% ============================================================
+% Noise-Aware Quantum Key Distribution Simulation (BB84 and E91)
+% Technical report -- single file, no images or extra files needed.
+% Overleaf: New Project -> Blank Project -> paste into main.tex -> Recompile
+% (default pdfLaTeX compiler works; all figures are drawn with pgfplots)
+% ============================================================
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{microtype}
+\usepackage{caption}
+\usepackage{pgfplots}
+\usepgfplotslibrary{groupplots}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+\pgfplotsset{compat=1.16}
+
+\captionsetup{font=small,labelfont=bf}
+\setlength{\parskip}{0.5em}
+\setlength{\parindent}{0pt}
+
+\definecolor{cideal}{RGB}{42,120,214}
+\definecolor{cnoisy}{RGB}{214,90,42}
+\definecolor{cgray}{RGB}{110,110,110}
+
+\newcommand{\QBER}{\mathrm{QBER}}
+\newcommand{\ibmfez}{\texttt{ibm\_fez}}
+
+\title{Noise-Aware Quantum Key Distribution Simulation:\\
+BB84 and E91 on an \ibmfez{} Noise Model}
+\author{Alysa Derks\\
+\small University of Colorado Boulder, M.S. Data Science\\
+\small CSCI 5263: Quantum Computer Architecture and Systems, Fall 2026}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Quantum key distribution (QKD) protocols are usually analysed with ideal qubits, but real devices add gate and readout errors that raise the error rate of the shared key and can look like an eavesdropper. I simulate two QKD protocols, BB84 and E91, on a Qiskit Aer noise model built from the calibration data of the 156-qubit IBM device \ibmfez{} (\texttt{FakeFez}). For each protocol I measure the quantum bit error rate (QBER), the CHSH value (for E91) and an asymptotic secret key fraction, with and without an intercept-resend eavesdropper (Eve) who attacks a chosen fraction of the qubits. I then ask which engineering choices (qubit selection, compiler optimization level, readout-error mitigation) recover the most key, and whether a qubit ranking based on an estimated success probability (ESP) from the calibration data still works when the device drifts. The main results are: (i)~on the default qubit pair the noise alone raises the E91 QBER to about 3\%, which cuts the key fraction to 0.59; (ii)~Eve is detected in both protocols, and the QBER crosses the 11\% limit at about 45\% interception (ideal) or 35\% (noisy E91); (iii)~choosing the qubit pair with ESP cuts the E91 QBER from 3.3\% to 1.0\%, readout mitigation does the same, and combining them reaches 0.4\% (key fraction 0.92); and (iv)~the ESP ranking degrades gracefully under simulated drift (rank correlation from $-0.99$ to $-0.80$) but still picks a pair that is close to the best one. Everything is simulation: no real hardware was used.
+\end{abstract}
+
+%------------------------------------------------------------
+\section{Introduction}
+%------------------------------------------------------------
+QKD lets two parties, Alice and Bob, agree on a secret key whose security rests on quantum mechanics rather than on computational assumptions. The two textbook protocols are BB84~\cite{bb84}, which sends single qubits prepared in random bases, and E91~\cite{ekert91}, which uses entangled pairs and a Bell test. Both detect an eavesdropper because measuring a qubit disturbs it, and the disturbance shows up as errors in the key.
+
+This is also the weakness in practice: any other source of errors looks the same. On a noisy device, two-qubit gate errors, readout errors and decoherence all raise the QBER, and above a threshold of roughly 11\% no secret key can be distilled~\cite{shorpreskill}. A QKD implementation on a quantum computer therefore has a noise budget, and the question for a computer architect is how much of that budget is spent by the hardware and how much of it can be recovered by software choices.
+
+I study this with simulation only. The project asks four questions:
+\begin{enumerate}
+  \item How much do realistic device errors (from the \ibmfez{} calibration) raise the QBER of BB84 and E91, compared with ideal qubits?
+  \item How do the QBER, the CHSH value and the key fraction respond to an intercept-resend eavesdropper, and is the attack still detectable on a noisy device?
+  \item Which of three software-level choices (qubit selection, compiler optimization level, readout-error mitigation) recovers the most key? I answer this with an additive ablation.
+  \item The qubit ranking I use comes from calibration data measured earlier. If the device drifts after calibration, does the ranking still pick good qubits?
+\end{enumerate}
+
+The contributions are a single reproducible notebook that implements both protocols with a configurable eavesdropper, a measured ablation of the three software choices, and a stress test of ESP-based qubit selection under simulated calibration drift.
+
+%------------------------------------------------------------
+\section{Background}
+%------------------------------------------------------------
+\subsection{BB84}
+Alice sends $n$ qubits. For each one she picks a random bit and a random basis (Z or X) and prepares the corresponding state. Bob measures each qubit in his own random basis. Afterwards they announce their bases (not the bits) and keep only the positions where the bases agree; this step is called sifting and keeps about half of the positions. In the absence of noise and eavesdropping the sifted bits agree exactly. They then compare a sample of the sifted bits to estimate the QBER.
+
+An intercept-resend eavesdropper measures each intercepted qubit in a random basis and sends a new qubit in the basis she measured. She picks the wrong basis half of the time. When the wrong basis is used, Bob's result (in the matching basis) is random, so he gets the wrong bit half of the time. A qubit that is intercepted therefore causes an error in the sifted key with probability $\tfrac12\cdot\tfrac12=\tfrac14$, and if Eve attacks a fraction $f$ of the qubits the expected QBER is $f/4$, which is 25\% at $f=1$.
+
+\subsection{E91 and the CHSH test}
+In E91, a source distributes Bell pairs $\tfrac{1}{\sqrt2}(|00\rangle+|11\rangle)$, one qubit to Alice and one to Bob. Each party measures along an angle $\theta$ in the X--Z plane. For this state the correlator $E(\theta_A,\theta_B)=P(\text{same})-P(\text{different})$ equals $\cos(\theta_A-\theta_B)$. I use Alice angles $a_i\in\{0^\circ,45^\circ,90^\circ\}$ and Bob angles $b_j\in\{45^\circ,90^\circ,135^\circ\}$. Two kinds of settings are used:
+\begin{itemize}
+  \item \textbf{CHSH settings.} Four combinations give the CHSH value~\cite{chsh}
+  \begin{equation}
+    S = E_{00}-E_{02}+E_{20}+E_{22}.
+  \end{equation}
+  Any local hidden-variable model satisfies $|S|\le 2$, while the ideal quantum value is $2\sqrt2\approx 2.83$. A measured $S$ well above 2 certifies that the pairs are entangled.
+  \item \textbf{Key settings.} The combinations $(a_1,b_0)$ and $(a_2,b_1)$ use the same angle on both sides (45$^\circ$/45$^\circ$ and 90$^\circ$/90$^\circ$). Ideally $E=1$, so the outcomes are equal and form the key. The key QBER is $(1-E)/2$, averaged over these two settings.
+\end{itemize}
+The remaining three angle combinations are not used. In total the experiment runs six settings (four for CHSH, two for the key).
+
+\subsection{QBER and the secret key fraction}
+The QBER $Q$ is the fraction of sifted bits on which Alice and Bob disagree. I convert it to an asymptotic secret key fraction with the standard expression
+\begin{equation}
+  r = \max\bigl(0,\;1-h(Q)-f_{\mathrm{ec}}\,h(Q)\bigr),\qquad
+  h(x) = -x\log_2 x-(1-x)\log_2(1-x),
+\end{equation}
+where $h$ is the binary entropy, the first $h(Q)$ term is the information that privacy amplification must remove, and the second is the information leaked by error correction. I take the error-correction efficiency $f_{\mathrm{ec}}=1$ (the Shannon limit), so $r=1-2h(Q)$, which reaches zero at $Q\approx 11\%$ in agreement with Shor and Preskill~\cite{shorpreskill}. In the report, ``key fraction'' means this $r$. Real error-correcting codes have $f_{\mathrm{ec}}>1$, so the real threshold is a little lower.
+
+%------------------------------------------------------------
+\section{Methods}
+%------------------------------------------------------------
+\subsection{Simulator and noise model}
+All experiments run in a Jupyter notebook with Qiskit 2.6.2, Qiskit Aer 0.18.4 and Qiskit IBM Runtime 0.52.1. The noisy simulator is \texttt{AerSimulator.from\_backend(FakeFez())}, which builds a noise model from the stored calibration snapshot of \ibmfez{}: per-gate depolarizing and thermal-relaxation errors, per-qubit readout errors, and the device coupling map. The ideal simulator is an \texttt{AerSimulator} without noise. Both are local simulators; no hardware job was submitted. Circuits are transpiled for \ibmfez{} (native gates include CZ, $\sqrt{X}$, $X$ and $R_z$) before simulation.
+
+\subsection{BB84 implementation}
+Each BB84 trial uses 20 qubits. Alice draws random bits and bases, Bob draws random bases, and each qubit is prepared and measured in its own circuit. Eve is modelled as intercept-resend: with probability $f$ she measures a qubit in a random basis and re-prepares the result before it reaches Bob. After sifting, I compute the QBER on the kept bits. A sweep uses $f\in\{0,25,50,75,100\}\%$ with 150 trials of 20 bits per setting on both the ideal and the noisy simulator, and I report the mean QBER and its standard error over trials. I also run a larger no-Eve experiment (300 trials) for the compiler comparison.
+
+\subsection{E91 implementation}
+The Bell pair is prepared with a Hadamard and a CNOT. To measure along angle $\theta$, a qubit gets a rotation $R_y(-\theta)$ followed by a Z-basis measurement. For each of the six settings I run 2000 shots and estimate $E=P(\text{same})-P(\text{different})$ from the counts, then compute $S$ and the key QBER as defined above. Results are averaged over 8 repeats (different simulator seeds) and I report the mean and the standard error. By default the experiment runs on qubits $(0,1)$, the first coupled pair of the device.
+
+\paragraph{Eavesdropper.} Eve acts on Bob's qubit: a mid-circuit measurement in a randomly chosen Z or X basis (a Hadamard before and after the measurement for X), with the collapsed qubit passed on to Bob. A sweep over the interception fraction $f$ splits the shots of every setting into three circuits: no Eve, Eve in Z and Eve in X, with $n_{\mathrm{eve}}=\mathrm{round}(\text{shots}\cdot f/2)$ shots for each Eve circuit. The three count dictionaries are pooled before computing the correlators. In the ideal case, full interception ($f=1$) turns the CHSH value into $\sqrt2\approx1.41$ and the key QBER into 25\%. An X-basis Eve is invisible in the 90$^\circ$/90$^\circ$ key setting (it is an X measurement itself), while either basis disturbs the 45$^\circ$/45$^\circ$ setting, which is why the key QBER of a full attack is 25\% and not 50\%.
+
+\subsection{Estimated success probability and qubit selection}
+To choose a qubit pair without running anything I compute an ESP for every directly coupled pair from the calibration data in \texttt{backend.target}:
+\begin{equation}
+  \mathrm{ESP}(a,b)=(1-\varepsilon_{CZ})\,(1-\varepsilon_{\mathrm{ro},a})\,(1-\varepsilon_{\mathrm{ro},b}),
+\end{equation}
+where $\varepsilon_{CZ}$ is the CZ gate error of the pair and $\varepsilon_{\mathrm{ro}}$ the readout error of each qubit. This is the probability that the one two-qubit gate and the two readouts all succeed. The device has 352 directed edges, which correspond to 176 unique coupled pairs. Seven of them have ESP below 0.5 (broken couplers) and are excluded from the ``working'' pairs. The best pair is the working pair with the highest ESP and the worst working pair is the one with the lowest ESP above the cutoff.
+
+\subsection{Compiler optimization level and dynamical decoupling}
+The Qiskit transpiler has optimization levels 0 to 3. Level 0 maps the circuit with a trivial layout and no optimization; higher levels choose the layout and routing more carefully and remove redundant gates. For BB84 I compare levels 0 to 3 on the same 20-qubit task. I also test dynamical decoupling (inserting echo pulses on idle qubits) on these circuits. For E91 on a fixed qubit pair the layout is forced, so the optimization level can only act on the gates.
+
+\subsection{Readout-error mitigation}
+I calibrate a $4\times4$ confusion matrix $M$ for the two measured qubits by preparing each of $|00\rangle,\dots,|11\rangle$ (4000 shots each) on the noisy simulator and recording what is measured. For an experiment, the measured distribution $p_{\mathrm{meas}}$ is corrected by $p_{\mathrm{true}}=M^{-1}p_{\mathrm{meas}}$, then clipped to non-negative values and renormalized. In the default pair, the diagonal of $M$ is 0.974--0.979 and the off-diagonals are 0.010--0.013.
+
+\subsection{Additive ablation}
+I measure the three software choices with an additive ablation on E91. The baseline is the default pair $(0,1)$ at optimization level 0 without mitigation. Each variant adds one layer to the baseline: the best ESP pair, optimization level 3, or readout mitigation. A final run uses all three together.
+
+\subsection{Simulated calibration drift}
+ESP is computed from a calibration that is measured at one moment, and the device keeps changing afterwards. To test the ranking under that change I create drifted copies of \texttt{FakeFez} in which each CZ error and each readout error is multiplied by an independent log-normal factor with width $\sigma\in\{0.5,1.0\}$ (both directions of a coupler share one factor; CZ errors are capped at 0.99 and readout errors at 0.5). With $\sigma=0.5$ a typical error changes by roughly $\pm50\%$ and with $\sigma=1$ by a factor of two to three. I draw 12 random working pairs (a fixed random seed), run E91 on each pair on the original device ($\sigma=0$) and on each drifted device, and compute the Spearman rank correlation $\rho$ between ESP and the measured QBER. A good predictor has $\rho$ close to $-1$. ESP is computed from the \emph{old} calibration, and as a reference also from the \emph{new} (drifted) one, which is what a fresh calibration would give.
+
+\subsection{Statistics and reproducibility}
+Uncertainties are standard errors over repeats or trials and contain sampling noise only. Seeds are fixed for the Samplers, the transpiler and the random generators used for the qubit sampling and for Eve, so the headline numbers can be regenerated from the notebook. The single-round example runs in the notebook, which I use for illustration, are not seeded in all cases and vary slightly between runs. The notebook is the reference for all code~\cite{notebook}.
+
+%------------------------------------------------------------
+\section{Results}
+%------------------------------------------------------------
+\subsection{BB84: noise and eavesdropping}
+Without Eve, the ideal simulator gives a QBER of exactly 0, while the \ibmfez{} noise model gives $0.003\pm0.001$ (key fraction 0.95). Noise alone therefore costs little in BB84 at this circuit size, because each qubit is prepared and measured with no entangling gate.
+
+With Eve, the QBER grows roughly as $f/4$ (Figure~\ref{fig:bb84}, Table~\ref{tab:bb84}). At 100\% interception the ideal QBER is $0.262\pm0.011$, close to the 25\% prediction, and the noisy value is $0.239\pm0.011$. Both curves cross the 11\% limit at about 45\% interception, so the key fraction is zero for $f\gtrsim 50\%$. At 25\% interception the key fraction falls to 0.43 (ideal) and 0.32 (noisy). The noisy curve is slightly higher at low $f$ and the two curves are within about one standard error of each other at high $f$.
+
+\begin{table}[ht]
+\centering
+\caption{BB84 QBER (mean $\pm$ standard error over 150 trials of 20 bits) and key fraction $r$ versus the fraction of qubits Eve intercepts. The key fraction is computed from the mean QBER with $f_{\mathrm{ec}}=1$.}
+\label{tab:bb84}
+\begin{tabular}{r l l l l}
+\toprule
+Eve fraction & QBER (ideal) & $r$ (ideal) & QBER (noisy) & $r$ (noisy)\\
+\midrule
+0\%   & $0.000\pm0.000$ & 1.00 & $0.003\pm0.001$ & 0.95\\
+25\%  & $0.050\pm0.006$ & 0.43 & $0.063\pm0.006$ & 0.32\\
+50\%  & $0.120\pm0.008$ & 0.00 & $0.132\pm0.009$ & 0.00\\
+75\%  & $0.195\pm0.010$ & 0.00 & $0.190\pm0.010$ & 0.00\\
+100\% & $0.262\pm0.011$ & 0.00 & $0.239\pm0.011$ & 0.00\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.82\linewidth, height=6.2cm,
+  xlabel={Fraction of qubits Eve intercepts (\%)},
+  ylabel={BB84 QBER},
+  xmin=-3, xmax=103, ymin=-0.01, ymax=0.32,
+  xtick={0,25,50,75,100},
+  grid=major, grid style={gray!25},
+  legend pos=north west, legend cell align=left,
+  legend style={font=\small},
+  every axis plot/.append style={thick}
+]
+\addplot[color=cideal, mark=*, error bars/.cd, y dir=both, y explicit] coordinates {
+ (0,0.000) +- (0,0.000) (25,0.050) +- (0,0.006) (50,0.120) +- (0,0.008)
+ (75,0.195) +- (0,0.010) (100,0.262) +- (0,0.011)};
+\addlegendentry{ideal}
+\addplot[color=cnoisy, mark=square*, error bars/.cd, y dir=both, y explicit] coordinates {
+ (0,0.003) +- (0,0.001) (25,0.063) +- (0,0.006) (50,0.132) +- (0,0.009)
+ (75,0.190) +- (0,0.010) (100,0.239) +- (0,0.011)};
+\addlegendentry{noisy (\ibmfez)}
+\addplot[color=cgray, dashed, no marks, domain=0:100] {0.11};
+\node[anchor=south east, font=\footnotesize, text=cgray] at (axis cs:100,0.112) {11\% limit};
+\end{axis}
+\end{tikzpicture}
+\caption{BB84 QBER versus the fraction of qubits intercepted by Eve, on the ideal and the noisy simulator. Error bars are one standard error. The dashed line is the 11\% limit above which no key can be distilled ($f_{\mathrm{ec}}=1$).}
+\label{fig:bb84}
+\end{figure}
+
+\subsection{E91 without Eve}
+On the default pair $(0,1)$ the ideal simulator gives $S\approx2.8$ and a key QBER of zero, up to sampling noise. With the \ibmfez{} noise the same experiment gives $S=2.654\pm0.029$ and a key QBER of $0.032\pm0.002$ (key fraction 0.59). The CHSH test still passes, since $S$ remains well above 2, but 3\% of the key bits are wrong, mostly because of the CZ error and readout errors of this particular pair. Single runs of 2000 shots per setting vary between about 2.7 and 2.8 for $S$, which is consistent with the standard errors.
+
+\subsection{E91 with Eve}
+The CHSH value falls and the key QBER rises almost linearly with the interception fraction (Figure~\ref{fig:e91eve} and Table~\ref{tab:e91eve}). The ideal CHSH value goes from 2.83 at $f=0$ to 1.42 at $f=1$, which is the $\sqrt2$ expected for a full attack, and the key QBER goes from 0 to 0.244. On the noisy default pair the whole curve is shifted: $S$ goes from 2.65 to 1.30 and the key QBER from 0.032 to 0.266.
+
+Eve is detectable by both tests, but the two tests react at different points. The CHSH value drops below the classical bound 2 at about 60\% interception (ideal) and 50\% (noisy). The key QBER crosses the 11\% limit earlier, at about 45\% (ideal) and 35\% (noisy). In this simulation the key QBER check therefore flags the attack before the Bell test does, and the noise on the default pair moves both thresholds to a smaller $f$, because the baseline error has already used part of the budget. At 25\% interception the key fraction is 0.35 (ideal) and 0.13 (noisy), and for $f\ge 50\%$ it is zero in both cases.
+
+\begin{table}[ht]
+\centering
+\caption{E91 on the default pair $(0,1)$: CHSH value $S$ and key QBER versus the fraction of pairs on which Eve measures Bob's qubit (2000 shots per setting, mean over 8 repeats). The key fraction $r$ uses $f_{\mathrm{ec}}=1$.}
+\label{tab:e91eve}
+\begin{tabular}{r l l l l l l}
+\toprule
+ & \multicolumn{3}{c}{ideal} & \multicolumn{3}{c}{noisy (\ibmfez)}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Eve fraction & $S$ & QBER & $r$ & $S$ & QBER & $r$\\
+\midrule
+0\%   & 2.83 & 0.000 & 1.00 & 2.65 & 0.032 & 0.59\\
+25\%  & 2.48 & 0.059 & 0.35 & 2.32 & 0.090 & 0.13\\
+50\%  & 2.13 & 0.120 & 0.00 & 1.98 & 0.147 & 0.00\\
+75\%  & 1.77 & 0.183 & 0.00 & 1.64 & 0.207 & 0.00\\
+100\% & 1.42 & 0.244 & 0.00 & 1.30 & 0.266 & 0.00\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{groupplot}[
+  group style={group size=2 by 1, horizontal sep=1.7cm},
+  width=0.47\linewidth, height=5.6cm,
+  xlabel={Eve fraction (\%)},
+  xmin=-3, xmax=103, xtick={0,25,50,75,100},
+  grid=major, grid style={gray!25},
+  every axis plot/.append style={thick}
+]
+\nextgroupplot[ylabel={CHSH value $S$}, ymin=1.0, ymax=3.0,
+  legend style={font=\scriptsize, at={(0.97,0.97)}, anchor=north east}]
+\addplot[color=cideal, mark=*] coordinates {(0,2.83) (25,2.48) (50,2.13) (75,1.77) (100,1.42)};
+\addlegendentry{ideal}
+\addplot[color=cnoisy, mark=square*] coordinates {(0,2.65) (25,2.32) (50,1.98) (75,1.64) (100,1.30)};
+\addlegendentry{noisy}
+\addplot[color=cgray, dashed, no marks, domain=0:100] {2.0};
+\node[anchor=north west, font=\scriptsize, text=cgray] at (axis cs:2,1.98) {classical bound 2};
+\nextgroupplot[ylabel={E91 key QBER}, ymin=-0.01, ymax=0.30,
+  legend style={font=\scriptsize, at={(0.03,0.97)}, anchor=north west}]
+\addplot[color=cideal, mark=*] coordinates {(0,0.000) (25,0.059) (50,0.120) (75,0.183) (100,0.244)};
+\addlegendentry{ideal}
+\addplot[color=cnoisy, mark=square*] coordinates {(0,0.032) (25,0.090) (50,0.147) (75,0.207) (100,0.266)};
+\addlegendentry{noisy}
+\addplot[color=cgray, dashed, no marks, domain=0:100] {0.11};
+\node[anchor=south east, font=\scriptsize, text=cgray] at (axis cs:100,0.113) {11\% limit};
+\end{groupplot}
+\end{tikzpicture}
+\caption{E91 on the default pair: CHSH value (left) and key QBER (right) versus the fraction of pairs on which Eve measures Bob's qubit. Both quantities change almost linearly with $f$. The CHSH curve falls toward $\sqrt2$ and the key QBER rises toward about 25\%.}
+\label{fig:e91eve}
+\end{figure}
+
+\subsection{E91 and the choice of qubit pair}
+The qubit pair has a large effect (Table~\ref{tab:pairs}). The best working pair, $(96,103)$ with ESP 0.990, reaches $S=2.778\pm0.026$ and a key QBER of $0.010\pm0.001$, almost the ideal values. The default pair $(0,1)$ has ESP 0.967 and gives 3.2\% QBER. The worst working pair, $(113,119)$ with ESP 0.868, gives $S=2.107\pm0.037$, only just above the classical bound, and a key QBER of $0.131\pm0.006$, which is above the 11\% limit, so no key can be extracted at all.
+
+The ESP terms explain the ordering. The worst pair has a normal CZ error (0.50\%) but one qubit with a readout error of 10.6\%, which is nearly all of its loss. The default pair has no single bad term but every term is larger than on the best pair (CZ error 1.02\% versus 0.46\%, readout error about 1.2\% versus 0.25\%).
+
+\begin{table}[ht]
+\centering
+\caption{E91 without Eve on three qubit pairs (2000 shots per setting, mean over 8 repeats).}
+\label{tab:pairs}
+\begin{tabular}{l r r r r r}
+\toprule
+Pair & ESP & $S$ & key QBER & $r$ & CZ / readout error (\%)\\
+\midrule
+best $(96,103)$        & 0.990 & $2.778\pm0.026$ & $0.010\pm0.001$ & 0.85 & 0.46 / 0.24, 0.29\\
+default $(0,1)$        & 0.967 & $2.654\pm0.029$ & $0.032\pm0.002$ & 0.59 & 1.02 / 1.15, 1.17\\
+worst working $(113,119)$ & 0.868 & $2.107\pm0.037$ & $0.131\pm0.006$ & 0.00 & 0.50 / 10.6, 2.4\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Ablation of the software choices}
+Table~\ref{tab:ablation} and Figure~\ref{fig:ablation} show the additive ablation. The baseline (default pair, level 0, no mitigation) has $S=2.647\pm0.028$, QBER $0.033\pm0.002$ and key fraction $0.584\pm0.018$. Two of the three layers matter:
+\begin{itemize}
+  \item \textbf{Best qubit pair.} QBER drops to $0.010\pm0.001$ and the key fraction rises to $0.835\pm0.008$. The pair has lower gate and readout error, and the effect is large.
+  \item \textbf{Readout mitigation.} On the default pair it gives the same QBER, $0.010\pm0.002$, and key fraction $0.837\pm0.025$, which suggests that readout error is the main part of the error on the default pair. The mitigation is likely to be optimistic here, because the confusion matrix is measured on the same noise model that generates the data (see Section~\ref{sec:limits}).
+  \item \textbf{Optimization level 3.} No effect on the default pair (QBER $0.032\pm0.002$, key fraction $0.592\pm0.017$ versus 0.584). The circuit is a Bell pair and two single-qubit rotations, so there is very little for the optimizer to remove, and the layout is fixed by the pair.
+\end{itemize}
+All three combined give $S=2.808\pm0.026$, QBER $0.004\pm0.001$ and key fraction $0.917\pm0.009$. In addition, dynamical decoupling inserted no pulses at all on these circuits (zero X gates before and after), since there are no long idle periods.
+
+\begin{table}[ht]
+\centering
+\caption{Additive ablation of E91 (mean $\pm$ standard error). Each row adds one layer to the baseline, except the last row, which has all three.}
+\label{tab:ablation}
+\begin{tabular}{l r r r}
+\toprule
+Configuration & $S$ & key QBER & key fraction\\
+\midrule
+Baseline (default pair, level 0) & $2.647\pm0.028$ & $0.033\pm0.002$ & $0.584\pm0.018$\\
++ best pair                      & 2.775           & $0.010\pm0.001$ & $0.835\pm0.008$\\
++ optimization level 3           & 2.654           & $0.032\pm0.002$ & $0.592\pm0.017$\\
++ readout mitigation             & 2.777           & $0.010\pm0.002$ & $0.837\pm0.025$\\
+All three                        & $2.808\pm0.026$ & $0.004\pm0.001$ & $0.917\pm0.009$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar, bar width=16pt,
+  width=0.9\linewidth, height=6cm,
+  ylabel={Key fraction $r$},
+  symbolic x coords={Baseline,Best pair,Level 3,Mitigation,All three},
+  xtick=data, x tick label style={font=\small},
+  ymin=0, ymax=1.05, ytick={0,0.2,0.4,0.6,0.8,1.0},
+  enlarge x limits=0.14,
+  grid=major, grid style={gray!25},
+  nodes near coords, nodes near coords style={font=\scriptsize, /pgf/number format/fixed, /pgf/number format/precision=2, yshift=2pt},
+  every axis plot/.append style={fill=cideal!75, draw=cideal!75!black}
+]
+\addplot+[error bars/.cd, y dir=both, y explicit, error bar style={black}] coordinates {
+  (Baseline,0.584) +- (0,0.018)
+  (Best pair,0.835) +- (0,0.008)
+  (Level 3,0.592) +- (0,0.017)
+  (Mitigation,0.837) +- (0,0.025)
+  (All three,0.917) +- (0,0.009)};
+\end{axis}
+\end{tikzpicture}
+\caption{Key fraction of E91 on the default pair, adding one software layer at a time (error bars: one standard error).}
+\label{fig:ablation}
+\end{figure}
+
+\subsection{Compiler optimization level for BB84}
+For BB84 the compiler affects the result through its layout choice. At levels 0 and 1 the 20 circuits are placed on qubits 0 to 19, with an average readout error of 1.03\%, and the QBER is $0.0122\pm0.0020$ and $0.0138\pm0.0021$. At levels 2 and 3 the transpiler picks qubits with lower readout error (0.30\%) and the QBER drops to $0.0026\pm0.0009$ and $0.0030\pm0.0010$ (300 trials, no Eve). The gain is therefore not due to circuit optimization, but to the layout.
+
+\subsection{Does ESP still work when the device drifts?}
+Table~\ref{tab:drift} and Figure~\ref{fig:drift} give the results for 12 sampled pairs. Without drift, ESP is an almost perfect predictor ($\rho=-0.99$). Under drift, the rank correlation of the \emph{old} ESP with the measured QBER falls to $-0.89$ at $\sigma=0.5$ and $-0.80$ at $\sigma=1$, while the ESP recomputed from the new calibration stays at $-1.00$. The old ESP gets worse at predicting the order, but it still picks a good pair: the pair with the highest old ESP has a QBER of 1.4--1.5\%, within 0.4 to 0.8 percentage points of the true best pair (1.0\% and 0.7\%) and far below the average pair (2.9\% and 3.9\%). The practical lesson is that a stale calibration is a good guide to avoid bad qubits, but a fresh one is needed to identify the best one.
+
+\begin{table}[ht]
+\centering
+\caption{Drift test on 12 random working pairs (E91, 2000 shots per setting, 4 repeats). $\rho$ is the Spearman rank correlation between ESP and the measured QBER; the last three columns are the measured QBER of the pair chosen with the old ESP, of the true best pair and of the average pair.}
+\label{tab:drift}
+\begin{tabular}{c r r r r r}
+\toprule
+$\sigma$ & $\rho$ (old ESP) & $\rho$ (new ESP) & QBER old-ESP pick & QBER true best & QBER average\\
+\midrule
+0.0 & $-0.99$ & $-0.99$ & 0.014 & 0.014 & 0.027\\
+0.5 & $-0.89$ & $-1.00$ & 0.014 & 0.010 & 0.029\\
+1.0 & $-0.80$ & $-1.00$ & 0.015 & 0.007 & 0.039\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.82\linewidth, height=6cm,
+  xlabel={Drift width $\sigma$},
+  ylabel={E91 key QBER (12-pair sample)},
+  xmin=-0.1, xmax=1.1, xtick={0,0.5,1.0},
+  ymin=0, ymax=0.045,
+  grid=major, grid style={gray!25},
+  legend style={font=\small, at={(0.03,0.97)}, anchor=north west},
+  every axis plot/.append style={thick}
+]
+\addplot[color=cideal, mark=*] coordinates {(0,0.014) (0.5,0.014) (1.0,0.015)};
+\addlegendentry{pair chosen with old ESP}
+\addplot[color=green!50!black, mark=triangle*] coordinates {(0,0.014) (0.5,0.010) (1.0,0.007)};
+\addlegendentry{true best pair}
+\addplot[color=cnoisy, mark=square*] coordinates {(0,0.027) (0.5,0.029) (1.0,0.039)};
+\addlegendentry{average pair}
+\end{axis}
+\end{tikzpicture}
+\caption{Effect of simulated drift on qubit selection. The pair picked with the old ESP stays close to the true best pair and clearly better than an average pair, although the gap to the best pair widens as $\sigma$ grows.}
+\label{fig:drift}
+\end{figure}
+
+%------------------------------------------------------------
+\section{Discussion}
+%------------------------------------------------------------
+\paragraph{Noise looks like an attacker.} A QKD receiver cannot tell why a bit is wrong. On the default pair the E91 QBER is already 3.2\% without any attack, which is 30\% of the 11\% budget, and Eve's measurements are added on top of this baseline. In the simulation, the QBER crosses the limit at 35\% interception on the noisy default pair instead of 45\% on ideal qubits, so a noisy device also reduces how much interception the protocol can tolerate before the key is lost.
+
+\paragraph{Entanglement costs more than prepare-and-measure.} BB84 on the same device shows 0.3\% QBER (with a good layout, or about 1\% with a poor one), while E91 on a default pair shows 3\%. The gap comes from the two-qubit gate and from having two readouts per key bit, in agreement with the ESP formula. This ties the performance of the protocol directly to the quality of the weakest component in the circuit.
+
+\paragraph{The software layer helps, but mostly through qubit choice.} Both the BB84 compiler test and the E91 ablation point to the same conclusion: what matters is \emph{which} physical qubits are used. Circuit optimization has no effect on circuits that are this short, and dynamical decoupling inserts nothing. The best pair and readout mitigation recover most of the loss, and together bring the QBER down to 0.4\% (key fraction 0.92 versus 0.58).
+
+\paragraph{Calibration is a guide, not a guarantee.} The drift test shows that an old ESP ranking degrades gracefully. It identifies pairs with high readout error well enough to avoid them, which is where the largest losses come from, but it is not enough to find the very best pair after the device has changed. A practical system should recompute ESP from the most recent calibration before every session.
+
+\paragraph{Two detection signals.} E91 provides the key QBER and the CHSH value. The CHSH value has the advantage of testing entanglement directly, but in this experiment the key QBER crosses its limit at a smaller interception fraction than $S$ crosses the classical bound (35--45\% versus 50--60\%). I did not test other attacks, so this ordering applies only to intercept-resend measurements in Z or X.
+
+%------------------------------------------------------------
+\section{Limitations}
+\label{sec:limits}
+%------------------------------------------------------------
+\begin{itemize}
+  \item \textbf{Simulation only.} The noise model comes from one calibration snapshot. It does not include crosstalk, leakage or the real time variation of a device, and the results are not a prediction of what hardware would give.
+  \item \textbf{Drift is simulated.} It is a random rescaling of CZ and readout errors, with one random draw for each $\sigma$ and 12 qubit pairs. It is not measured drift data.
+  \item \textbf{Mitigation is probably optimistic.} The confusion matrix is measured on the same noise model that produces the data, so the correction is almost exactly right. On real hardware, the calibration would be older than the experiment and the correction would be less effective.
+  \item \textbf{Simple attack model.} Eve is an intercept-resend attacker (Z or X basis in E91, random basis in BB84), and in E91 the sweep runs on the default pair. Collective and coherent attacks are not considered.
+  \item \textbf{Asymptotic key fraction.} The formula assumes infinitely many bits and $f_{\mathrm{ec}}=1$. Real finite-size keys and real error-correcting codes would give a lower fraction and a threshold below 11\%.
+  \item \textbf{Sampling noise only.} Error bars include the finite number of shots and trials, not the systematic uncertainty from the noise model. Some E91 sweep values in this report are means without standard errors.
+  \item \textbf{Small circuits.} BB84 trials use 20 bits and E91 uses a single pair of qubits, so these are noise benchmarks and not a secure QKD system. The classical post-processing (error correction and privacy amplification) is not implemented.
+\end{itemize}
+
+%------------------------------------------------------------
+\section{Conclusion}
+%------------------------------------------------------------
+On a noise model of \ibmfez{}, BB84 is nearly unaffected by device noise (0.3\% QBER), while E91 on the default qubit pair has about 3\% wrong key bits and its key fraction falls to 0.59 (ideal: 1.0). An intercept-resend eavesdropper is detectable in both protocols, and the noisy QBER crosses the 11\% limit at a smaller interception fraction than the ideal one. Selecting qubits by ESP and mitigating readout errors each cut the E91 QBER to 1.0\%, and together they reach 0.4\%, whereas compiler optimization has no effect on these short circuits. The ESP ranking degrades under simulated drift, but it still avoids the bad qubits, which suggests recomputing it from fresh calibration data before each run. The natural next steps are to run the same circuits on real \ibmfez{} hardware, to replace the simulated drift with calibration histories, and to add error correction and privacy amplification to complete the QKD pipeline.
+
+%------------------------------------------------------------
+\begin{thebibliography}{9}
+\bibitem{bb84} C.~H. Bennett and G.~Brassard, ``Quantum cryptography: Public key distribution and coin tossing,'' in \emph{Proc. IEEE Int. Conf. on Computers, Systems and Signal Processing}, Bangalore, India, 1984, pp.~175--179.
+\bibitem{ekert91} A.~K. Ekert, ``Quantum cryptography based on Bell's theorem,'' \emph{Phys. Rev. Lett.} \textbf{67}, 661 (1991).
+\bibitem{chsh} J.~F. Clauser, M.~A. Horne, A.~Shimony, and R.~A. Holt, ``Proposed experiment to test local hidden-variable theories,'' \emph{Phys. Rev. Lett.} \textbf{23}, 880 (1969).
+\bibitem{shorpreskill} P.~W. Shor and J.~Preskill, ``Simple proof of security of the BB84 quantum key distribution protocol,'' \emph{Phys. Rev. Lett.} \textbf{85}, 441 (2000).
+\bibitem{scarani} V.~Scarani, H.~Bechmann-Pasquinucci, N.~J. Cerf, M.~Du\v{s}ek, N.~L\"utkenhaus, and M.~Peev, ``The security of practical quantum key distribution,'' \emph{Rev. Mod. Phys.} \textbf{81}, 1301 (2009).
+\bibitem{ibmlearn} IBM Quantum Learning, ``Quantum key distribution'' module. \url{https://quantum.cloud.ibm.com/learning/en/modules/computer-science/quantum-key-distribution}
+\bibitem{qiskit} Qiskit, Qiskit Aer and Qiskit IBM Runtime (including \texttt{FakeFez}), IBM. \url{https://github.com/Qiskit}
+\bibitem{notebook} A.~Derks, \texttt{QKD\_BB84\_E91\_Noise.ipynb}, course project notebook, CSCI 5263, University of Colorado Boulder, 2026.
+\end{thebibliography}
+
+\end{document}
